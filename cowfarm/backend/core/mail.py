@@ -19,11 +19,21 @@ import os
 import smtplib
 from email.message import EmailMessage
 
+import requests
+
 SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
 SMTP_USER = os.getenv("SMTP_USER")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
 CONTACT_EMAIL_TO = os.getenv("CONTACT_EMAIL_TO", "cowfarmcolombia@gmail.com")
+
+# Alternativa sin SMTP (para Render gratis, que bloquea los puertos SMTP):
+# la API HTTP de Brevo. Si BREVO_API_KEY está definida, se usa en lugar de SMTP.
+#   BREVO_API_KEY - clave de API de Brevo (SMTP & API -> API Keys)
+#   MAIL_FROM     - remitente verificado en Brevo (por defecto SMTP_USER o
+#                   CONTACT_EMAIL_TO)
+BREVO_API_KEY = (os.getenv("BREVO_API_KEY") or "").strip()
+MAIL_FROM = os.getenv("MAIL_FROM") or SMTP_USER or CONTACT_EMAIL_TO
 
 
 class ErrorEnvioCorreo(Exception):
@@ -31,18 +41,45 @@ class ErrorEnvioCorreo(Exception):
 
 
 def correo_configurado() -> bool:
-    return bool(SMTP_USER and SMTP_PASSWORD)
+    return bool(BREVO_API_KEY or (SMTP_USER and SMTP_PASSWORD))
 
 
 def _verificar_configuracion() -> None:
     if not correo_configurado():
         raise ErrorEnvioCorreo(
             "El envío de correo no está configurado en el servidor "
-            "(faltan SMTP_USER / SMTP_PASSWORD en el .env)."
+            "(faltan BREVO_API_KEY, o SMTP_USER / SMTP_PASSWORD, en el .env)."
+        )
+
+
+def _enviar_brevo(correo: EmailMessage) -> None:
+    datos = {
+        "sender": {"name": "CowFarm", "email": MAIL_FROM},
+        "to": [{"email": correo["To"]}],
+        "subject": correo["Subject"],
+        "textContent": correo.get_content(),
+    }
+    if correo["Reply-To"]:
+        datos["replyTo"] = {"email": correo["Reply-To"]}
+    try:
+        respuesta = requests.post(
+            "https://api.brevo.com/v3/smtp/email",
+            json=datos,
+            headers={"api-key": BREVO_API_KEY, "accept": "application/json"},
+            timeout=15,
+        )
+    except Exception as err:  # noqa: BLE001
+        raise ErrorEnvioCorreo(f"No se pudo enviar el correo: {err}") from err
+    if respuesta.status_code >= 300:
+        raise ErrorEnvioCorreo(
+            f"No se pudo enviar el correo (Brevo {respuesta.status_code}): {respuesta.text[:200]}"
         )
 
 
 def _enviar(correo: EmailMessage) -> None:
+    if BREVO_API_KEY:
+        _enviar_brevo(correo)
+        return
     try:
         with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10) as servidor:
             servidor.starttls()
